@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Watch Later - a small local web app around yt-dlp.
 
-Runs on your Mac. Open it on the Mac at http://localhost:8765, or on your
+Runs on your Mac or Windows PC. Open it there at http://localhost:8765, or on your
 iPhone (same Wi-Fi, or anywhere via Tailscale) at the address printed in
-Terminal. Only uses the Python standard library (works with macOS's built-in
-python3); the actual downloading is done by the `yt-dlp` program.
+Terminal. Only uses the Python standard library (macOS's built-in python3 is
+fine; on Windows install Python 3); the actual downloading is done by the `yt-dlp` program.
 """
 import json
 import mimetypes
@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 import webbrowser
+import platform
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
@@ -28,8 +29,17 @@ PORT = int(os.environ.get("YTDL_PORT", "8765"))
 OUT_DIR = os.path.expanduser(os.environ.get("YTDL_OUT", "~/Downloads/Watch Later"))
 CONFIG_PATH = os.path.expanduser("~/.watch-later.json")
 
-# Make Homebrew / Deno installs findable even when launched by double-click.
-for _p in ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.deno/bin")]:
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+OS_NAME = "windows" if IS_WIN else ("mac" if IS_MAC else "linux")
+
+# Make Homebrew / winget / Deno installs findable even when launched by double-click.
+if IS_WIN:
+    _extra = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links"),
+              os.path.expanduser("~/.deno/bin")]
+else:
+    _extra = ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.deno/bin")]
+for _p in _extra:
     if _p not in os.environ.get("PATH", "").split(os.pathsep):
         os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
 
@@ -39,6 +49,8 @@ DENO = shutil.which("deno")
 NODE = shutil.which("node")
 
 COMMON = ["--no-playlist", "--color", "never"]
+# Make yt-dlp talk UTF-8 to us on every platform (Windows defaults to cp1252).
+CHILD_ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
 
 
 def js_runtime_args():
@@ -84,6 +96,9 @@ def lan_ip():
 
 
 def bonjour_name():
+    if not IS_MAC:
+        n = socket.gethostname().split(".")[0]
+        return (n + ".local") if n else None
     try:
         n = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True,
                            text=True, timeout=3).stdout.strip()
@@ -94,7 +109,8 @@ def bonjour_name():
 
 def phone_urls():
     urls = []
-    for host in (bonjour_name(), lan_ip()):
+    order = (lan_ip(), bonjour_name()) if IS_WIN else (bonjour_name(), lan_ip())
+    for host in order:
         if host:
             urls.append("http://%s:%d" % (host, PORT))
     return urls
@@ -156,7 +172,8 @@ def get_info(url):
     if not YTDLP:
         raise RuntimeError("yt-dlp is not installed. See the README for setup.")
     cmd = [YTDLP, "-J"] + COMMON + js_runtime_args() + ["--", url]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, errors="replace")
+    r = subprocess.run(cmd, capture_output=True, timeout=180, encoding="utf-8",
+                       errors="replace", env=CHILD_ENV)
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError(last_error(r.stderr or r.stdout))
     d = json.loads(r.stdout)
@@ -311,6 +328,19 @@ def pp_label(name):
     return "Processing…"
 
 
+def reveal(path):
+    """Show a file (or the download folder) in Finder / File Explorer."""
+    if IS_WIN:
+        if path:
+            subprocess.Popen('explorer /select,"%s"' % os.path.normpath(path))
+        else:
+            os.startfile(OUT_DIR)
+    elif IS_MAC:
+        subprocess.Popen(["open", "-R", path] if path else ["open", OUT_DIR])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path) if path else OUT_DIR])
+
+
 def newest_file_since(t0):
     best, best_t = "", 0
     try:
@@ -331,7 +361,8 @@ def run_job(job, cmd):
     stages = STAGES.get(job.kind, ["Downloading…"])
     try:
         job.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, bufsize=1, errors="replace")
+                                    bufsize=1, encoding="utf-8", errors="replace",
+                                    env=CHILD_ENV)
     except Exception as e:
         job.status, job.error = "error", str(e)
         return
@@ -457,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
             local = self.is_local()
             return self.send_json({
                 "authed": self.authed(), "local": local,
-                "ytdlp": bool(YTDLP), "ffmpeg": bool(FFMPEG), "jsruntime": bool(DENO or NODE),
+                "os": OS_NAME, "ytdlp": bool(YTDLP), "ffmpeg": bool(FFMPEG), "jsruntime": bool(DENO or NODE),
                 "out_dir": OUT_DIR.replace(os.path.expanduser("~"), "~"),
                 "phone_urls": phone_urls() if local else [],
                 "code": ACCESS_CODE if local else None,
@@ -555,16 +586,14 @@ class Handler(BaseHTTPRequestHandler):
                 job.proc.terminate()
             return self.send_json({"ok": True})
 
-        # Mac-only actions
+        # Actions only for the computer running the app
         if not self.is_local():
-            return self.send_json({"error": "Only available on the Mac"}, 403)
+            return self.send_json({"error": "Only available on the computer running Watch Later"}, 403)
         if u.path == "/api/reveal":
             job = JOBS.get(str(body.get("id", "")))
-            if job and job.filepath and os.path.exists(job.filepath):
-                subprocess.Popen(["open", "-R", job.filepath])
-            else:
-                os.makedirs(OUT_DIR, exist_ok=True)
-                subprocess.Popen(["open", OUT_DIR])
+            target = job.filepath if (job and job.filepath and os.path.exists(job.filepath)) else ""
+            os.makedirs(OUT_DIR, exist_ok=True)
+            reveal(target)
             return self.send_json({"ok": True})
         if u.path == "/api/quit":
             self.send_json({"ok": True})
@@ -676,7 +705,7 @@ font-weight:650;font-size:17px;padding:0 22px;min-height:48px;color:#fff;backgro
 
  <div id="lock" class="card lock" style="display:none">
   <div style="font-size:19px;font-weight:700">Enter access code</div>
-  <div class="hint" style="margin-top:6px">It's shown in the app on your Mac (and in its Terminal window).</div>
+  <div class="hint" style="margin-top:6px">It's shown on the computer running Watch Later (and in its Terminal window).</div>
   <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••">
   <button class="btn big" id="unlock" style="width:100%">Unlock</button>
   <div class="err" id="lockErr"></div>
@@ -772,14 +801,14 @@ async function init() {
   if (!STATUS.authed) return showLock();
   showApp();
   const w = [];
-  if (!STATUS.ytdlp) w.push('<b>yt-dlp isn’t installed</b> on the Mac, so nothing can be downloaded yet. See the README.');
+  if (!STATUS.ytdlp) w.push('<b>yt-dlp isn’t installed</b> on this computer, so nothing can be downloaded yet. See the README.');
   if (!STATUS.ffmpeg) w.push('<b>ffmpeg isn’t installed</b>, so only low resolutions (usually 360p) are available.');
   if (!STATUS.jsruntime) w.push('<b>Deno isn’t installed</b>, so YouTube may hide HD formats or refuse downloads.');
-  if (w.length && STATUS.local) { $('#warn').innerHTML = w.join('<br>') + '<br>Fix: run <code>brew install yt-dlp ffmpeg deno</code> in Terminal, then restart the app.'; $('#warn').style.display = 'block'; }
+  if (w.length && STATUS.local) { $('#warn').innerHTML = w.join('<br>') + '<br>Fix: run <code>' + (STATUS.os === 'windows' ? 'winget install yt-dlp.yt-dlp Gyan.FFmpeg DenoLand.Deno' : 'brew install yt-dlp ffmpeg deno') + '</code> in Terminal, then restart the app.'; $('#warn').style.display = 'block'; }
   if (STATUS.local) {
     const urls = STATUS.phone_urls.map(u => '<code>' + esc(u) + '</code>').join(' or ');
     $('#macPanel').innerHTML =
-      '<b>📱 Use it on your iPhone.</b> On the same Wi-Fi, open ' + (urls || 'this Mac’s address') +
+      '<b>📱 Use it on your iPhone.</b> On the same Wi-Fi, open ' + (urls || 'this computer’s address') +
       ' in Safari and enter code <code>' + esc(STATUS.code) + '</code>. Then tap Share › <b>Add to Home Screen</b>.' +
       '<div class="foot" style="margin-top:12px"><span class="small">Files are saved to ' + esc(STATUS.out_dir) + '</span>' +
       '<span class="btns"><button class="btn ghost sm" id="openDir">Open folder</button><button class="btn ghost sm" id="quit">Quit app</button></span></div>';
@@ -880,7 +909,7 @@ function paint(it, primary) {
     box.querySelector('button').onclick = () => api('/api/cancel', {id: j.id}).catch(() => {});
   } else if (d.status === 'done') {
     const save = STATUS.local
-      ? '<button class="btn ghost sm" data-a="reveal">Show in Finder</button>'
+      ? '<button class="btn ghost sm" data-a="reveal">' + (STATUS.os === 'mac' ? 'Show in Finder' : 'Show in folder') + '</button>'
       : '<a class="btn sm" href="/api/file?id=' + encodeURIComponent(j.id) + '" download>' + ICON_DL + 'Save to iPhone</a>';
     box.innerHTML = '<div class="status ok">✓ ' + esc(d.filename || 'Saved') + '</div><div class="btns">' + save +
       '<button class="btn ghost sm" data-a="again">Again</button></div>';
@@ -909,23 +938,52 @@ async function poll(it) {
   if (j.data.status === 'running') setTimeout(() => poll(it), 700);
 }
 
-init().catch(e => { document.body.innerHTML = '<p class="sub" style="margin-top:80px">Can’t reach the app on your Mac. Is it running?</p>'; });
+init().catch(e => { document.body.innerHTML = '<p class="sub" style="margin-top:80px">Can’t reach Watch Later on your computer. Is it running?</p>'; });
 </script>
 </body>
 </html>
 """
 
 
+INSTALL_CMD = ("winget install yt-dlp.yt-dlp Gyan.FFmpeg DenoLand.Deno" if IS_WIN
+               else "brew install yt-dlp ffmpeg deno")
+
+
+def windows_daily_update():
+    """Keep yt-dlp current on Windows (the Mac launcher does this with Homebrew)."""
+    stamp = os.path.expanduser("~/.watch-later-updated")
+    try:
+        if time.time() - os.path.getmtime(stamp) < 86400:
+            return
+    except OSError:
+        pass
+    if shutil.which("winget"):
+        print("  Checking for yt-dlp updates...")
+        try:
+            subprocess.run(["winget", "upgrade", "--id", "yt-dlp.yt-dlp", "-e", "--silent",
+                            "--accept-source-agreements", "--accept-package-agreements"],
+                           capture_output=True, timeout=300)
+        except Exception:
+            pass
+    try:
+        open(stamp, "a").close()
+        os.utime(stamp, None)
+    except OSError:
+        pass
+
+
 def main():
     global HTTPD
+    if IS_WIN and YTDLP:
+        windows_daily_update()
     print("\n  Watch Later")
     print("  -------------")
     if not YTDLP:
-        print("  yt-dlp isn't installed. In Terminal run:\n\n      brew install yt-dlp ffmpeg deno\n")
+        print("  yt-dlp isn't installed. In Terminal run:\n\n      %s\n" % INSTALL_CMD)
     if not FFMPEG:
         print("  Note: ffmpeg not found - only low resolutions will be offered.")
     if not (DENO or NODE):
-        print("  Note: Deno not found - YouTube may hide HD formats. Run: brew install deno")
+        print("  Note: Deno not found - YouTube may hide HD formats. Run: %s" % INSTALL_CMD)
     os.makedirs(OUT_DIR, exist_ok=True)
     try:
         HTTPD = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
@@ -934,11 +992,11 @@ def main():
         webbrowser.open("http://localhost:%d" % PORT)
         return
     HTTPD.daemon_threads = True
-    print("  On this Mac:   http://localhost:%d" % PORT)
+    print("  On this computer: http://localhost:%d" % PORT)
     for u in phone_urls():
-        print("  On iPhone:     %s" % u)
-    print("  Access code:   %s" % ACCESS_CODE)
-    print("  Saving to:     %s" % OUT_DIR)
+        print("  On iPhone:        %s" % u)
+    print("  Access code:      %s" % ACCESS_CODE)
+    print("  Saving to:        %s" % OUT_DIR)
     print("\n  Leave this window open while you use it. Press Ctrl+C to stop.\n")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.7, lambda: webbrowser.open("http://localhost:%d" % PORT)).start()
