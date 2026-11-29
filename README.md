@@ -29,6 +29,8 @@ It runs on your **Mac** or **Windows PC**, which does the downloading. You can u
 
 ## One-time setup (Windows)
 
+Step-by-step guide with iPhone, Tailscale and troubleshooting sections: **[SETUP-WINDOWS.md](SETUP-WINDOWS.md)**. Short version:
+
 1. Open **Terminal** (or PowerShell) and install Python and the download tools with Windows' built-in installer:
    ```
    winget install Python.Python.3.12 yt-dlp.yt-dlp Gyan.FFmpeg DenoLand.Deno
